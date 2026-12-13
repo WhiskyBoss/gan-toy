@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GAN 玩具實驗室｜生成器 vs 判別器即時訓練</title>
+<style>
+:root{--bg:#0f1420;--card:#1a2133;--card2:#222b42;--text:#e8ecf6;--muted:#9aa7c2;--accent:#ffb454;--accent2:#5ec8e6;--good:#7ee08a;--bad:#ff7a7a;--border:#33405e}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;background:var(--bg);color:var(--text);line-height:1.55}
+header{padding:20px 16px 8px;max-width:1080px;margin:0 auto}
+h1{font-size:1.55rem;margin:0 0 6px}.sub{color:var(--muted);margin:0}
+main{max-width:1080px;margin:0 auto;padding:12px 16px 32px;display:grid;gap:16px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px}
+.card h2{font-size:1.08rem;margin:0 0 10px}
+.note{background:#2a2417;border:1px solid #6b5626;border-radius:10px;padding:10px 12px;font-size:.9rem}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button{background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:999px;padding:8px 14px;font-size:.95rem;cursor:pointer;min-height:40px}
+button:hover{border-color:var(--accent)}
+button.active{background:var(--accent);color:#1c1405;border-color:var(--accent);font-weight:700}
+button.warn.active{background:var(--bad);border-color:var(--bad);color:#2a0505}
+label{font-size:.92rem;color:var(--muted)}
+input[type=range]{accent-color:var(--accent);width:140px;max-width:52vw}
+.viz{display:grid;grid-template-columns:1fr;gap:16px}
+@media(min-width:820px){.viz{grid-template-columns:1.25fr 1fr}h1{font-size:2rem}}
+canvas.plot{width:100%;height:auto;aspect-ratio:1;background:#0a0f1c;border:1px solid var(--border);border-radius:12px}
+canvas.loss{width:100%;height:auto;aspect-ratio:4/3;background:#0a0f1c;border:1px solid var(--border);border-radius:12px}
+.legend{display:flex;gap:16px;flex-wrap:wrap;color:var(--muted);font-size:.88rem;margin-top:8px}
+.dot{display:inline-block;width:11px;height:11px;border-radius:50%;vertical-align:-1px;margin-right:5px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:10px}
+.stat{background:var(--card2);border-radius:10px;padding:10px;text-align:center}
+.stat b{display:block;font-size:1.12rem;color:var(--accent);font-variant-numeric:tabular-nums}
+.stat span{color:var(--muted);font-size:.82rem}
+footer{max-width:1080px;margin:0 auto;padding:0 16px 36px;color:var(--muted);font-size:.88rem}
+</style>
+</head>
+<body>
+<header>
+<h1>🎭 GAN 玩具實驗室</h1>
+<p class="sub">生成器（Generator）想騙過判別器（Discriminator），判別器想抓出假貨——兩個 MLP 在你的瀏覽器裡用真正的反向傳播即時對抗訓練，學習 2D 點分布。</p>
+</header>
+<main>
+<section class="card">
+<div class="note"><strong>誠實標示：</strong>這是<strong>玩具規模</strong>的 GAN：生成器與判別器都是小型 MLP（隱藏層 24×24），在 2D 點分布上以 Adam 訓練，原理與真實 GAN 相同，但規模與真實影像 GAN（百萬級參數、卷積架構）相差甚遠。訓練不保證收斂——這正是 GAN 出名難訓的地方，可以自己調學習率體驗。</div>
+<h2 style="margin-top:16px">目標分布與訓練控制</h2>
+<div class="row" id="distRow"></div>
+<div class="row" style="margin-top:12px">
+<button id="playBtn" class="active">⏸ 暫停</button>
+<button id="stepBtn">單步 ×10</button>
+<button id="resetBtn">↺ 重置權重</button>
+<button id="collapseBtn" class="warn">模式崩塌示範：關</button>
+</div>
+<div class="row" style="margin-top:12px">
+<label>生成器學習率 <b id="lrGVal"></b></label>
+<input type="range" id="lrG" min="-3.7" max="-2" step="0.05" value="-3.3">
+<label>判別器學習率 <b id="lrDVal"></b></label>
+<input type="range" id="lrD" min="-3.7" max="-2" step="0.05" value="-3.0">
+<label>速度 <b id="speedVal"></b> 步/幀</label>
+<input type="range" id="speed" min="1" max="30" step="1" value="3">
+</div>
+<p class="sub" id="collapseNote" style="margin-top:10px"></p>
+</section>
+
+<section class="card">
+<div class="viz">
+<div>
+<h2>真實 vs 生成點（背景 = 判別器信心）</h2>
+<canvas id="scatter" class="plot" width="560" height="560" aria-label="真實與生成點散佈圖"></canvas>
+<div class="legend">
+<span><span class="dot" style="background:#5ec8e6"></span>真實資料</span>
+<span><span class="dot" style="background:#ffb454"></span>生成資料</span>
+<span>背景越亮藍 = 判別器越覺得「是真的」</span>
+</div>
+</div>
+<div>
+<h2>損失曲線</h2>
+<canvas id="lossCanvas" class="loss" width="560" height="420" aria-label="損失曲線"></canvas>
+<div class="legend">
+<span><span class="dot" style="background:#5ec8e6"></span>判別器損失</span>
+<span><span class="dot" style="background:#ffb454"></span>生成器損失</span>
+</div>
+<div class="stats" style="margin-top:14px">
+<div class="stat"><b id="stStep">0</b><span>訓練步數</span></div>
+<div class="stat"><b id="stDLoss">–</b><span>判別器損失</span></div>
+<div class="stat"><b id="stGLoss">–</b><span>生成器損失</span></div>
+<div class="stat"><b id="stDReal">–</b><span>D(真實) 平均</span></div>
+<div class="stat"><b id="stDFake">–</b><span>D(生成) 平均</span></div>
+<div class="stat"><b id="stSpread">–</b><span>生成點散佈程度</span></div>
+</div>
+</div>
+</div>
+</section>
+
+<section class="card">
+<h2>怎麼讀這個實驗？</h2>
+<p>判別器損失低、D(真實) 高而 D(生成) 低，代表判別器佔上風；生成器進步時 D(生成) 會往 0.5 靠近（判別器分不出真假），橘色點也會逐漸覆蓋藍色分布。理想均衡點是 D 輸出 ≈ 0.5。</p>
+<p><strong>模式崩塌（mode collapse）</strong>是 GAN 的經典失敗模式：生成器只產生少數幾種「安全」的樣本，放棄分布的其他部分。開啟上方示範會把潛在向量 z 幾乎固定（噪聲縮小到 2%），生成點會塌縮成一小團——這模擬了生成器忽略多樣性的效果。關閉後重置權重即可恢復正常訓練。</p>
+</section>
+</main>
+<footer>
+<p><strong>免責聲明：</strong>本頁為教育／示範用途的簡化模型。網路規模、資料與訓練流程皆為玩具等級，結果僅供理解 GAN 的對抗訓練原理，不代表真實生成模型的品質或行為，請勿用於任何正式用途。</p>
+</footer>
+<script>
+(function(){
+'use strict';
+// ---------- 基礎 ----------
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function randn(rng){var u=0,v=0;while(!u)u=rng();while(!v)v=rng();return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);}
+function sigmoid(x){return 1/(1+Math.exp(-x));}
+// ---------- MLP（含 Adam 與反向傳播；權重為扁平 Float64Array 以求速度） ----------
+function createMLP(sizes,hiddenAct,seed,outputAct){
+  var rng=mulberry32(seed);
+  var W=[],b=[],mW=[],vW=[],mb=[],vb=[];
+  for(var l=0;l<sizes.length-1;l++){
+    var scale=Math.sqrt(2/(sizes[l]+sizes[l+1]));
+    var mat=new Float64Array(sizes[l+1]*sizes[l]);
+    for(var i=0;i<mat.length;i++)mat[i]=randn(rng)*scale;
+    W.push(mat);mW.push(new Float64Array(mat.length));vW.push(new Float64Array(mat.length));
+    b.push(new Float64Array(sizes[l+1]));
+    mb.push(new Float64Array(sizes[l+1]));vb.push(new Float64Array(sizes[l+1]));
+  }
+  return {sizes:sizes.slice(),hiddenAct:hiddenAct,outputAct:outputAct||'linear',
+          W:W,b:b,mW:mW,vW:vW,mb:mb,vb:vb,t:0};
+}
+function actF(name,x){return name==='tanh'?Math.tanh(x):(x>0?x:0.2*x);} // leaky relu
+function actD(name,y){return name==='tanh'?1-y*y:(y>0?1:0.2);}
+var OUT_SCALE=1.7;
+function mlpForward(net,input){
+  var acts=[Float64Array.from(input)];
+  var a=acts[0];
+  for(var l=0;l<net.W.length;l++){
+    var nIn=net.sizes[l],nOut=net.sizes[l+1],W=net.W[l];
+    var z=new Float64Array(nOut);
+    for(var o=0;o<nOut;o++){
+      var s=net.b[l][o],base=o*nIn;
+      for(var i=0;i<nIn;i++)s+=W[base+i]*a[i];
+      z[o]=s;
+    }
+    var last=(l===net.W.length-1);
+    if(last){
+      if(net.outputAct==='tanh')for(var q=0;q<z.length;q++)z[q]=Math.tanh(z[q])*OUT_SCALE;
+      a=z;
+    }else if(net.hiddenAct==='tanh'){
+      for(var q2=0;q2<z.length;q2++)z[q2]=Math.tanh(z[q2]);
+      a=z;
+    }else{
+      for(var q3=0;q3<z.length;q3++)if(z[q3]<0)z[q3]*=0.2;
+      a=z;
+    }
+    acts.push(a);
+  }
+  return {acts:acts,output:a};
+}
+function zeroGrads(net){
+  return {
+    gW:net.W.map(function(mat){return new Float64Array(mat.length);}),
+    gb:net.b.map(function(v){return new Float64Array(v.length);})
+  };
+}
+// 反向傳播：dOut 為對輸出的梯度；grads 非 null 時累加參數梯度；回傳對輸入的梯度
+function mlpBackward(net,cache,dOut,grads){
+  var delta=Float64Array.from(dOut);
+  if(net.outputAct==='tanh'){
+    var out=cache.acts[cache.acts.length-1];
+    for(var k=0;k<delta.length;k++){var t=out[k]/OUT_SCALE;delta[k]*=OUT_SCALE*(1-t*t);}
+  }
+  for(var l=net.W.length-1;l>=0;l--){
+    var nIn=net.sizes[l],nOut=net.sizes[l+1],W=net.W[l],aPrev=cache.acts[l];
+    if(grads){
+      var gW=grads.gW[l];
+      for(var o=0;o<nOut;o++){
+        grads.gb[l][o]+=delta[o];
+        var base=o*nIn,d=delta[o];
+        for(var i=0;i<nIn;i++)gW[base+i]+=d*aPrev[i];
+      }
+    }
+    var dPrev=new Float64Array(nIn);
+    for(var o2=0;o2<nOut;o2++){
+      var base2=o2*nIn,d2=delta[o2];
+      for(var i2=0;i2<nIn;i2++)dPrev[i2]+=W[base2+i2]*d2;
+    }
+    if(l>0){
+      var aHere=cache.acts[l];
+      delta=dPrev;
+      if(net.hiddenAct==='tanh'){for(var i3=0;i3<delta.length;i3++){var av=aHere[i3];delta[i3]*=1-av*av;}}
+      else{for(var i4=0;i4<delta.length;i4++)if(aHere[i4]<=0)delta[i4]*=0.2;}
+    }else{
+      return dPrev;
+    }
+  }
+}
+function adamStep(net,grads,lr){
+  net.t++;
+  var b1=0.9,b2=0.999,eps=1e-8;
+  var bc1=1-Math.pow(b1,net.t),bc2=1-Math.pow(b2,net.t);
+  for(var l=0;l<net.W.length;l++){
+    var W=net.W[l],m=net.mW[l],v=net.vW[l],g=grads.gW[l];
+    for(var i=0;i<W.length;i++){
+      m[i]=b1*m[i]+(1-b1)*g[i];
+      v[i]=b2*v[i]+(1-b2)*g[i]*g[i];
+      W[i]-=lr*(m[i]/bc1)/(Math.sqrt(v[i]/bc2)+eps);
+    }
+    var bb=net.b[l],mb=net.mb[l],vb=net.vb[l],gb=grads.gb[l];
+    for(var o=0;o<bb.length;o++){
+      mb[o]=b1*mb[o]+(1-b1)*gb[o];
+      vb[o]=b2*vb[o]+(1-b2)*gb[o]*gb[o];
+      bb[o]-=lr*(mb[o]/bc1)/(Math.sqrt(vb[o]/bc2)+eps);
+    }
+  }
+}
+// ---------- 2D 分布 ----------
+var DISTRIBUTIONS=['環形','雙月','3×3 網格','高斯混合'];
+function sampleReal(name,rng){
+  rng=rng||Math.random;
+  if(name==='環形'){
+    var a=rng()*2*Math.PI,r=1+randn(rng)*0.08;
+    return [r*Math.cos(a),r*Math.sin(a)];
+  }
+  if(name==='雙月'){
+    var t=rng()*Math.PI;
+    if(rng()<0.5)return [Math.cos(t)*1.05-0.1,Math.sin(t)*0.85-0.25+randn(rng)*0.06];
+    return [1-Math.cos(t)*1.05-0.95,-Math.sin(t)*0.85+0.45+randn(rng)*0.06];
+  }
+  if(name==='3×3 網格'){
+    var cx=(Math.floor(rng()*3)-1)*0.9,cy=(Math.floor(rng()*3)-1)*0.9;
+    return [cx+randn(rng)*0.09,cy+randn(rng)*0.09];
+  }
+  // 高斯混合：四個團塊
+  var centers=[[-0.8,-0.8],[0.8,-0.8],[-0.8,0.8],[0.8,0.8]];
+  var c=centers[Math.floor(rng()*4)];
+  return [c[0]+randn(rng)*0.2,c[1]+randn(rng)*0.2];
+}
+// ---------- GAN ----------
+var Z_DIM=4;
+function createGAN(seed){
+  seed=seed==null?1234:seed;
+  return {
+    G:createMLP([Z_DIM,24,24,2],'tanh',seed,'tanh'),
+    D:createMLP([2,24,24,1],'leaky',seed+999),
+    step:0
+  };
+}
+function sampleZ(rng,collapse){
+  var scale=collapse?0.02:1;
+  var z=[];for(var i=0;i<Z_DIM;i++)z.push(randn(rng)*scale);
+  return z;
+}
+function generate(gan,n,rng,collapse){
+  rng=rng||Math.random;
+  var pts=[];
+  for(var i=0;i<n;i++)pts.push(mlpForward(gan.G,sampleZ(rng,collapse)).output);
+  return pts;
+}
+function discriminate(gan,pt){return sigmoid(mlpForward(gan.D,pt).output[0]);}
+// 一步對抗訓練：先更新 D（真=1、假=0），再更新 G（讓 D 把假的判成 1，非飽和損失）
+function trainStep(gan,distName,opts){
+  opts=opts||{};
+  var batch=opts.batch||32,lrG=opts.lrG||0.0005,lrD=opts.lrD||0.001;
+  var rng=opts.rng||Math.random,collapse=!!opts.collapse;
+  var i,z,fake,real,cacheD,logit,p;
+  // --- D 更新 ---
+  var gD=zeroGrads(gan.D),dLoss=0,dRealSum=0,dFakeSum=0;
+  for(i=0;i<batch;i++){
+    real=sampleReal(distName,rng);
+    cacheD=mlpForward(gan.D,real);logit=cacheD.output[0];p=sigmoid(logit);
+    dLoss+=-Math.log(Math.max(p,1e-12));dRealSum+=p;
+    mlpBackward(gan.D,cacheD,[(p-1)/batch],gD);
+    z=sampleZ(rng,collapse);
+    fake=mlpForward(gan.G,z).output;
+    cacheD=mlpForward(gan.D,fake);logit=cacheD.output[0];p=sigmoid(logit);
+    dLoss+=-Math.log(Math.max(1-p,1e-12));dFakeSum+=p;
+    mlpBackward(gan.D,cacheD,[p/batch],gD);
+  }
+  dLoss/=batch;
+  adamStep(gan.D,gD,lrD);
+  // --- G 更新 ---
+  var gG=zeroGrads(gan.G),gLoss=0;
+  for(i=0;i<batch;i++){
+    z=sampleZ(rng,collapse);
+    var cacheG=mlpForward(gan.G,z);
+    cacheD=mlpForward(gan.D,cacheG.output);
+    p=sigmoid(cacheD.output[0]);
+    gLoss+=-Math.log(Math.max(p,1e-12));
+    var dFake=mlpBackward(gan.D,cacheD,[(p-1)/batch],null); // 梯度穿過 D（不更新 D）
+    mlpBackward(gan.G,cacheG,dFake,gG);
+  }
+  gLoss/=batch;
+  adamStep(gan.G,gG,lrG);
+  gan.step++;
+  return {dLoss:dLoss,gLoss:gLoss,dReal:dRealSum/batch,dFake:dFakeSum/batch,step:gan.step};
+}
+function spread(pts){
+  var mx=0,my=0;
+  pts.forEach(function(p){mx+=p[0];my+=p[1];});
+  mx/=pts.length;my/=pts.length;
+  var v=0;pts.forEach(function(p){v+=(p[0]-mx)*(p[0]-mx)+(p[1]-my)*(p[1]-my);});
+  return Math.sqrt(v/pts.length);
+}
+// ---------- 狀態與 UI ----------
+var state={
+  dist:'環形',gan:createGAN(1234),playing:true,collapse:false,
+  lrG:0.0005,lrD:0.001,speed:3,history:[],last:null,seed:1234
+};
+var rng=mulberry32(20261214);
+function $(id){return document.getElementById(id);}
+function ctxOf(cv){try{return cv.getContext?cv.getContext('2d'):null;}catch(e){return null;}}
+var RANGE=1.9;
+function toPx(cv,p){
+  return [(p[0]/RANGE*0.5+0.5)*cv.width,(0.5-p[1]/RANGE*0.5)*cv.height];
+}
+function drawScatter(){
+  var cv=$('scatter'),ctx=ctxOf(cv);if(!ctx)return;
+  // 判別器信心背景
+  var cells=28,cs=cv.width/cells;
+  for(var i=0;i<cells;i++)for(var j=0;j<cells;j++){
+    var x=((j+0.5)/cells-0.5)*2*RANGE,y=(0.5-(i+0.5)/cells)*2*RANGE;
+    var p=discriminate(state.gan,[x,y]);
+    ctx.fillStyle='rgba(94,200,230,'+(p*0.34).toFixed(3)+')';
+    ctx.fillRect(j*cs,i*cs,Math.ceil(cs),Math.ceil(cs));
+  }
+  ctx.strokeStyle='rgba(150,165,200,0.25)';ctx.lineWidth=1;
+  var c=toPx(cv,[0,0]);
+  ctx.beginPath();ctx.moveTo(c[0],0);ctx.lineTo(c[0],cv.height);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(0,c[1]);ctx.lineTo(cv.width,c[1]);ctx.stroke();
+  var viewRng=mulberry32(777); // 固定檢視樣本，避免畫面閃爍
+  var i2,pt,px;
+  ctx.fillStyle='rgba(94,200,230,0.85)';
+  for(i2=0;i2<350;i2++){pt=sampleReal(state.dist,viewRng);px=toPx(cv,pt);ctx.beginPath();ctx.arc(px[0],px[1],3,0,7);ctx.fill();}
+  var fake=generate(state.gan,350,viewRng,state.collapse);
+  ctx.fillStyle='rgba(255,180,84,0.9)';
+  fake.forEach(function(p2){var q=toPx(cv,p2);ctx.beginPath();ctx.arc(q[0],q[1],3,0,7);ctx.fill();});
+  return fake;
+}
+function drawLoss(){
+  var cv=$('lossCanvas'),ctx=ctxOf(cv);if(!ctx)return;
+  ctx.clearRect(0,0,cv.width,cv.height);
+  var h=state.history;
+  ctx.strokeStyle='rgba(150,165,200,0.3)';ctx.strokeRect(38.5,14.5,cv.width-52,cv.height-48);
+  ctx.fillStyle='#9aa7c2';ctx.font='20px system-ui';
+  ctx.fillText('2.0',2,26);ctx.fillText('0',14,cv.height-30);
+  if(h.length<2)return;
+  function line(key,color){
+    ctx.strokeStyle=color;ctx.lineWidth=2.4;ctx.beginPath();
+    h.forEach(function(pt,i){
+      var x=38+(cv.width-52)*i/(h.length-1);
+      var y=14+(cv.height-48)*(1-Math.min(2,pt[key])/2);
+      if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+    });
+    ctx.stroke();
+  }
+  line('dLoss','#5ec8e6');line('gLoss','#ffb454');
+}
+function render(fake){
+  var dr=$('distRow');dr.innerHTML='';
+  DISTRIBUTIONS.forEach(function(name){
+    var b=document.createElement('button');b.textContent=name;
+    if(name===state.dist)b.className='active';
+    b.onclick=function(){setDistribution(name);};
+    dr.appendChild(b);
+  });
+  $('playBtn').textContent=state.playing?'⏸ 暫停':'▶ 繼續訓練';
+  $('playBtn').className=state.playing?'active':'';
+  $('collapseBtn').textContent='模式崩塌示範：'+(state.collapse?'開':'關');
+  $('collapseBtn').className='warn'+(state.collapse?' active':'');
+  $('collapseNote').textContent=state.collapse
+    ?'⚠️ 模式崩塌示範開啟：潛在向量 z 的噪聲被縮小到 2%，生成器幾乎每次都收到同一個 z，生成點塌縮成一小團，無法覆蓋整個分布。'
+    :'';
+  $('lrGVal').textContent=state.lrG.toFixed(4);
+  $('lrDVal').textContent=state.lrD.toFixed(4);
+  $('speedVal').textContent=state.speed;
+  var last=state.last;
+  $('stStep').textContent=state.gan.step;
+  $('stDLoss').textContent=last?last.dLoss.toFixed(3):'–';
+  $('stGLoss').textContent=last?last.gLoss.toFixed(3):'–';
+  $('stDReal').textContent=last?last.dReal.toFixed(3):'–';
+  $('stDFake').textContent=last?last.dFake.toFixed(3):'–';
+  if(fake)$('stSpread').textContent=spread(fake).toFixed(3);
+  drawLoss();
+}
+function step(n){
+  var last=null;
+  for(var i=0;i<(n||1);i++){
+    last=trainStep(state.gan,state.dist,{lrG:state.lrG,lrD:state.lrD,rng:rng,collapse:state.collapse});
+    if(state.gan.step%5===0||i===(n||1)-1){
+      state.history.push({dLoss:last.dLoss,gLoss:last.gLoss});
+      if(state.history.length>400)state.history.shift();
+    }
+  }
+  state.last=last;
+  render(drawScatter());
+  return last;
+}
+function reset(seed){
+  state.seed=seed==null?Math.floor(Math.random()*1e9):seed;
+  state.gan=createGAN(state.seed);
+  state.history=[];state.last=null;
+  render(drawScatter());
+}
+function setDistribution(name){
+  if(DISTRIBUTIONS.indexOf(name)<0)return false;
+  state.dist=name;reset(state.seed);return true;
+}
+function setCollapse(v){state.collapse=!!v;render(drawScatter());}
+function setPlaying(v){state.playing=!!v;render();}
+$('playBtn').onclick=function(){setPlaying(!state.playing);};
+$('stepBtn').onclick=function(){step(10);};
+$('resetBtn').onclick=function(){reset();};
+$('collapseBtn').onclick=function(){setCollapse(!state.collapse);};
+$('lrG').oninput=function(){state.lrG=Math.pow(10,parseFloat(this.value));render();};
+$('lrD').oninput=function(){state.lrD=Math.pow(10,parseFloat(this.value));render();};
+$('speed').oninput=function(){state.speed=parseInt(this.value,10);render();};
+render(drawScatter());
+(function loop(){
+  if(state.playing)step(state.speed);
+  if(typeof requestAnimationFrame==='function')requestAnimationFrame(loop);
+})();
+window.__app={
+  Z_DIM:Z_DIM,DISTRIBUTIONS:DISTRIBUTIONS,
+  mulberry32:mulberry32,randn:randn,sigmoid:sigmoid,
+  createMLP:createMLP,mlpForward:mlpForward,mlpBackward:mlpBackward,zeroGrads:zeroGrads,adamStep:adamStep,
+  sampleReal:sampleReal,sampleZ:sampleZ,createGAN:createGAN,generate:generate,
+  discriminate:discriminate,trainStep:trainStep,spread:spread,
+  state:state,step:step,reset:reset,setDistribution:setDistribution,
+  setCollapse:setCollapse,setPlaying:setPlaying
+};
+})();
+</script>
+</body>
+</html>
